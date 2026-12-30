@@ -78,3 +78,7 @@ blood check
 blood test
 blood lint
 ```
+
+## Support
+
+Like this project? [Buy me a coffee](https://buymeacoffee.com/zerotheory)!
