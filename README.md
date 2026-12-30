@@ -18,6 +18,8 @@ Press `p` to pause and `q` or Ctrl-C to quit.
 
 Use a terminal with 256 colors, true color and a font that has half-width katakana.
 
+![screenshot](bmatrix01.png)
+
 ## Examples
 
 ```sh
