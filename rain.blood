@@ -1,0 +1,218 @@
+/// The rain itself: columns of falling streaks over a grid of glyphs. No I/O.
+namespace blood_matrix
+
+/// The characters tmatrix rains, each one cell wide.
+const GLYPHS: str = " \"*+-.012345789:<=>AIMRTXZ|¦╌･ｰｱｳｴｵｶｷｹｻｼｽｾﾀﾂﾃﾅﾆﾇﾈﾊﾋﾍﾎﾏﾐﾑﾒﾓﾕﾗﾘﾜ𐌇"
+
+/// Steps a finished title stays readable before the rain takes it back.
+const TITLE_HOLD: u64 = 30
+
+@derive(Copy, Eq)
+pub enum Shade { Empty, Last, Dim, Mid, Bright, Head }
+
+/// One streak: `head` is the row of its front, which starts above the screen.
+@derive(Copy)
+pub struct Streak {
+    head: i64
+    length: i64
+}
+
+pub struct Column {
+    speed: f64
+    /// The part of a row fallen so far but not yet shown.
+    carry: f64
+    /// Oldest (lowest on screen) first.
+    streaks: Vec<Streak>
+    /// Empty rows to leave above the newest streak.
+    next_gap: i64
+}
+
+/// A screen position's glyph, and the steps until it changes (`period` 0: never).
+@derive(Copy)
+pub struct Cell {
+    glyph: u64
+    period: u64
+    left: u64
+}
+
+/// One title letter: locked once the rain has reached it.
+pub struct Letter {
+    text: str
+    locked: bool
+}
+
+pub struct Rain {
+    rows: u64
+    cols: u64
+    columns: Vec<Column>
+    /// Row by row, `rows * cols` of them.
+    cells: Vec<Cell>
+    title: Vec<Letter>
+    /// Steps since the whole title locked.
+    held: u64
+    title_done: bool
+    rng: std.rand.Rng
+}
+
+pub fn split_chars(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 1..s.len() + 1 {
+        if s.is_char_boundary(i) {
+            out.push(s[start..i].clone())
+            start = i
+        }
+    }
+    out
+}
+
+pub fn glyph_table() -> Vec<str> { split_chars(GLYPHS) }
+
+fn pick(mut rng: std.rand.Rng, s: Span) -> u64 { s.lo + rng.below(s.hi - s.lo + 1) }
+
+fn new_cell(mut rng: std.rand.Rng, o: Options, glyphs: u64) -> Cell {
+    let period = pick(mut rng, o.update)
+    Cell { glyph: rng.below(glyphs), period, left: period }
+}
+
+fn new_column(mut rng: std.rand.Rng, o: Options) -> Column {
+    Column {
+        speed: rng.range_f64(o.speed_lo, o.speed_hi),
+        carry: 0.0,
+        streaks: [],
+        next_gap: pick(mut rng, o.start_gap).to_i64(),
+    }
+}
+
+pub fn Rain.new(rows: u64, cols: u64, o: Options, glyphs: u64, seed: u64) -> Rain {
+    let title: Vec<Letter> = []
+    for c in split_chars(o.title) { title.push(Letter { text: c.clone(), locked: false }) }
+    let rain = Rain {
+        rows: 0,
+        cols: 0,
+        columns: [],
+        cells: [],
+        title,
+        held: 0,
+        title_done: o.title.is_empty(),
+        rng: std.rand.seeded(seed),
+    }
+    rain.resize(rows, cols, o, glyphs)
+    rain
+}
+
+/// Fits the rain to a new screen size. Columns that still fit keep falling.
+pub fn Rain.resize(mut r: Rain, rows: u64, cols: u64, o: Options, glyphs: u64) {
+    while r.columns.len() > cols { let _ = r.columns.pop() ?? new_column(mut r.rng, o) }
+    while r.columns.len() < cols {
+        let c = new_column(mut r.rng, o)
+        r.columns.push(move c)
+    }
+    r.cells.clear()
+    for _ in 0..rows * cols {
+        let cell = new_cell(mut r.rng, o, glyphs)
+        r.cells.push(cell)
+    }
+    r.rows = rows
+    r.cols = cols
+}
+
+/// Moves a column down one row, adding a streak at the top when there is room.
+fn fall(mut c: Column, rows: i64, mut rng: std.rand.Rng, o: Options) {
+    for s in mut c.streaks { s.head += 1 }
+    if c.streaks.len() > 0 && c.streaks[0].head - c.streaks[0].length >= rows {
+        let _ = c.streaks.remove(0) ?? Streak { head: 0, length: 0 }
+    }
+    let n = c.streaks.len()
+    // Rows free above the newest streak; before the first one, the gap counts down instead.
+    let ready = if n == 0 {
+        c.next_gap -= 1
+        c.next_gap < 0
+    } else {
+        c.streaks[n - 1].head - c.streaks[n - 1].length >= c.next_gap
+    }
+    if ready {
+        c.streaks.push(Streak { head: 0, length: pick(mut rng, o.length).to_i64() })
+        c.next_gap = pick(mut rng, o.gap).to_i64()
+    }
+}
+
+/// Where the title starts, as `(row, column)`, if it fits.
+pub fn Rain.title_at(r: Rain) -> Option<(u64, u64)> {
+    let n = r.title.len()
+    if r.title_done || n > r.cols || r.rows == 0 { return .None }
+    .Some((r.rows / 2, (r.cols - n) / 2))
+}
+
+fn lock_title(mut r: Rain) {
+    let .Some(at) = r.title_at() else { return }
+    let all = true
+    for i in 0..r.title.len() {
+        for s in r.columns[at.1 + i].streaks {
+            // A fast streak can jump past the row, so test its whole length.
+            let row = at.0.to_i64()
+            if s.head >= row && s.head - s.length < row { r.title[i].locked = true }
+        }
+        if !r.title[i].locked { all = false }
+    }
+    if all {
+        r.held += 1
+        if r.held > TITLE_HOLD { r.title_done = true }
+    }
+}
+
+/// Advances the whole picture by one step.
+pub fn Rain.step(mut r: Rain, o: Options, glyphs: u64) {
+    for i in 0..r.cells.len() {
+        let cell = r.cells[i]
+        if cell.period > 0 {
+            cell.left -= 1
+            if cell.left == 0 {
+                cell.glyph = r.rng.below(glyphs)
+                cell.left = cell.period
+            }
+            r.cells[i] = cell
+        }
+    }
+    let rows = r.rows.to_i64()
+    for x in 0..r.cols {
+        r.columns[x].carry += r.columns[x].speed
+        while r.columns[x].carry >= 1.0 {
+            r.columns[x].carry -= 1.0
+            fall(mut r.columns[x], rows, mut r.rng, o)
+            // Each head brings a fresh glyph with it.
+            for k in 0..r.columns[x].streaks.len() {
+                let head = r.columns[x].streaks[k].head
+                if head < rows {
+                    let cell = new_cell(mut r.rng, o, glyphs)
+                    r.cells[head.to_u64() * r.cols + x] = cell
+                }
+            }
+        }
+    }
+    lock_title(mut r)
+}
+
+/// The shade of the cell `pos` places from the tail (0 is the very end) of a streak.
+/// The first eighth is darkest, then dim to a quarter, mid to a half, and bright.
+pub fn shade_at(pos: i64, length: i64, fade: bool) -> Shade {
+    if pos == length - 1 { return .Head }
+    if !fade { return .Bright }
+    if pos < length / 8 { return .Last }
+    if pos * 4 < length { return .Dim }
+    if pos * 2 < length { return .Mid }
+    .Bright
+}
+
+/// Writes the shade of every cell in column `x`, top to bottom, into `out`.
+pub fn Rain.shades(r: Rain, x: u64, fade: bool, mut out: Vec<Shade>) {
+    out.clear()
+    for _ in 0..r.rows { out.push(.Empty) }
+    let rows = r.rows.to_i64()
+    for s in r.columns[x].streaks {
+        for pos in 0..s.length {
+            let y = s.head - s.length + 1 + pos
+            if y >= 0 && y < rows { out[y.to_u64()] = shade_at(pos, s.length, fade) }
+        }
+    }
+}

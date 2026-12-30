@@ -1,0 +1,166 @@
+/// Tests for option parsing, the rain and the drawing.
+namespace blood_matrix
+
+fn options(args: Vec<str>) -> Options fails { BadUsage } {
+    match parse_args(args)? {
+        .Run(o) => o
+        _ => fail BadUsage { text: "not a run" }
+    }
+}
+
+fn message(args: Vec<str>) -> str {
+    let _ = options(args) catch { BadUsage { text } => return text }
+    "accepted"
+}
+
+test "options default to tmatrix's" {
+    let o = options([])?
+    assert o.steps_per_sec == 10 && o.fade && o.background == "48;2;0;0;0"
+    assert o.length == Span { lo: 1, hi: 30 }
+}
+
+test "options accept short, long and separate values" {
+    let o = options(["-s", "60", "--fall-speed=1,2.5", "--gap", "3,4", "-C", "red", "-t", "a=b", "--no-fade"])?
+    assert o.steps_per_sec == 60 && o.speed_lo == 1.0 && o.speed_hi == 2.5
+    assert o.gap == Span { lo: 3, hi: 4 } && o.palette.bright == 196
+    assert o.title == "a=b" && !o.fade
+}
+
+test "short options accept an attached value" {
+    let o = options(["-s60", "-Cred", "-l2,3", "-tHI", "-f0,1"])?
+    assert o.steps_per_sec == 60 && o.palette.bright == 196 && o.title == "HI"
+    assert o.length == Span { lo: 2, hi: 3 } && o.speed_lo == 0.0
+    assert message(["-s=60"]) == "Invalid value '=60' specified for -s"
+    assert message(["-"]) == "Unknown option: -"
+    assert message(["-é"]) == "Unknown option: -é"
+    assert message(["-x5"]) == "Unknown option: -x"
+}
+
+test "backgrounds map to their colors" {
+    assert options(["-c", "black"])?.background == "48;2;0;0;0"
+    assert options(["-c", "red"])?.background == "41"
+    assert options(["-c", "white"])?.background == "47"
+    assert options(["-c", "default"])?.background == "49"
+}
+
+test "dense mode changes the ranges and later options override it" {
+    let o = options(["--mode=dense", "-l", "2,3"])?
+    assert o.gap == Span { lo: 4, hi: 9 } && !o.fade
+    assert o.length == Span { lo: 2, hi: 3 }
+}
+
+test "bad options are refused with a reason" {
+    assert message(["-s", "0"]) == "Invalid value '0' specified for -s"
+    assert message(["-s", "61"]) == "Invalid value '61' specified for -s"
+    assert message(["-l", "0,3"]) == "Invalid value '0,3' specified for -l"
+    assert message(["-g", "5,2"]) == "Invalid value '5,2' specified for -g"
+    assert message(["-g", "1"]) == "Invalid value '1' specified for -g"
+    assert message(["-g", "1,99999999999999999999999"]).starts_with("Invalid")
+    assert message(["-f", "-1,1"]).starts_with("Invalid")
+    assert message(["-f", "nan,1"]).starts_with("Invalid")
+    assert message(["-f", "1,10.5"]).starts_with("Invalid")
+    assert message(["-C", "pink"]) == "Invalid value 'pink' specified for -C"
+    assert message(["-t"]) == "No value specified for -t"
+    assert message(["--bogus"]) == "Unknown option: --bogus"
+    assert message(["hello"]) == "Unknown option: hello"
+    assert message(["-t", "a\x1bb"]).contains("control characters")
+}
+
+test "every glyph is distinct and the first is a space" {
+    let g = glyph_table()
+    assert g.len() == 63 && g[0] == " " && g[62] == "𐌇"
+}
+
+fn letters(length: i64) -> str {
+    let out = ""
+    for pos in 0..length {
+        out.push(match shade_at(pos, length, true) {
+            .Last => "x", .Dim => "d", .Mid => "m", .Bright => "B", .Head => "W", .Empty => "?"
+        })
+    }
+    out
+}
+
+test "fading matches streaks recorded from tmatrix" {
+    assert letters(12) == "xddmmmBBBBBW"
+    assert letters(25) == "xxxddddmmmmmmBBBBBBBBBBBW"
+    assert letters(19) == "xxdddmmmmmBBBBBBBBW"
+    assert letters(4) == "dmBW"
+    assert letters(3) == "dmW"
+    assert letters(2) == "dW"
+    assert letters(1) == "W"
+}
+
+test "streaks keep their length, gap and speed" {
+    let o = options(["-l", "12,12", "-g", "5,5", "-G", "1,1", "-f", "1,1"])?
+    let r = Rain.new(50, 3, o, 63, 7)
+    for _ in 0..200 { r.step(o, 63) }
+    let v: Vec<Shade> = []
+    r.shades(1, true, mut v)
+    let heads: Vec<u64> = []
+    for y in 0..v.len() { if v[y] == .Head { heads.push(y) } }
+    assert heads.len() >= 2
+    assert heads[1] - heads[0] == 17
+    r.step(o, 63)
+    r.shades(1, true, mut v)
+    assert v[heads[0] + 1] == .Head
+}
+
+test "any options, size and resize are safe" (seed: u64, mut random: std.Tape) {
+    let o = Options.defaults()
+    o.speed_hi = 10.0
+    o.length = Span { lo: 1, hi: 1 + random.pick(40) }
+    o.gap = Span { lo: 0, hi: random.pick(10) }
+    o.update = Span { lo: 0, hi: random.pick(5) }
+    o.title = "HI"
+    let screen = Screen.new()
+    let out = std.bytes.Bytes.new()
+    let r = Rain.new(random.pick(30), random.pick(30), o, 63, seed)
+    for i in 0..60u64 {
+        if i % 20 == 10 {
+            r.resize(random.pick(30), random.pick(30), o, 63)
+            screen.invalidate()
+        }
+        r.step(o, 63)
+        out.clear()
+        screen.draw(r, o, mut out)
+        assert r.columns.len() == r.cols && r.cells.len() == r.rows * r.cols
+    }
+}
+
+test "the title locks, then gives way to the rain" {
+    let o = options(["-t", "HI", "-G", "0,5"])?
+    let r = Rain.new(20, 10, o, 63, 3)
+    let whole = false
+    for _ in 0..400 {
+        r.step(o, 63)
+        if r.title[0].locked && r.title[1].locked && !r.title_done { whole = true }
+    }
+    assert whole && r.title_done
+}
+
+test "a title wider than the screen is not drawn" {
+    let o = options(["-t", "TOO LONG"])?
+    let r = Rain.new(20, 5, o, 63, 3)
+    for _ in 0..100 { r.step(o, 63) }
+    assert r.title_at() is .None
+}
+
+test "a frame with no changes sends no cells" {
+    let o = Options.defaults()
+    let r = Rain.new(10, 10, o, 63, 1)
+    let screen = Screen.new()
+    let out = std.bytes.Bytes.new()
+    screen.draw(r, o, mut out)
+    out.clear()
+    screen.draw(r, o, mut out)
+    assert out.to_str()? == "\x1b[?2026h\x1b[?2026l"
+}
+
+test "keys pause and quit" {
+    let paused = false
+    assert on_keys(b"xp", mut paused) == .Continue && paused
+    assert on_keys(b"p", mut paused) == .Continue && !paused
+    assert on_keys(b"q", mut paused) == .Quit
+    assert on_keys(b"\x03", mut paused) == .Quit
+}

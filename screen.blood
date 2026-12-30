@@ -1,0 +1,100 @@
+/// Turns the rain into terminal output, sending only the cells that changed.
+namespace blood_matrix
+
+/// What a cell shows: a glyph number, or `TITLE_BASE` plus a title letter's index.
+@derive(Copy, Eq)
+pub struct Drawn {
+    what: u64
+    shade: Shade
+}
+
+const TITLE_BASE: u64 = 1_000_000
+
+pub struct Screen {
+    glyphs: Vec<str>
+    /// What the terminal shows now, row by row. Empty means unknown: redraw it all.
+    shown: Vec<Drawn>
+    next: Vec<Drawn>
+    shades: Vec<Shade>
+}
+
+pub fn Screen.new() -> Screen { Screen { glyphs: glyph_table(), shown: [], next: [], shades: [] } }
+
+/// Forgets what is on screen, so the next frame clears and redraws everything.
+pub fn Screen.invalidate(mut s: Screen) { s.shown.clear() }
+
+fn push_style(mut out: std.bytes.Bytes, shade: Shade, p: Palette) {
+    let color = match shade {
+        .Head => 15
+        .Last => p.last
+        .Dim => p.dim
+        .Mid => p.mid
+        _ => p.bright
+    }
+    out.push_str("\x1b[38;5;")
+    out.push_u64(color)
+    out.push_str("m")
+}
+
+/// Appends the bytes that bring the terminal from the last frame to this one.
+pub fn Screen.draw(mut s: Screen, r: Rain, o: Options, mut out: std.bytes.Bytes) {
+    let blank = Drawn { what: 0, shade: .Empty }
+    let total = r.rows * r.cols
+    s.next.clear()
+    for _ in 0..total { s.next.push(blank) }
+    for x in 0..r.cols {
+        r.shades(x, o.fade, mut s.shades)
+        for y in 0..r.rows {
+            let shade = s.shades[y]
+            // Glyph 0 is a space, the same as an empty cell.
+            let glyph = r.cells[y * r.cols + x].glyph
+            if shade != .Empty && glyph != 0 { s.next[y * r.cols + x] = Drawn { what: glyph, shade } }
+        }
+    }
+    if r.title_at() is .Some(at) {
+        for i in 0..r.title.len() {
+            if r.title[i].locked {
+                s.next[at.0 * r.cols + at.1 + i] = Drawn { what: TITLE_BASE + i, shade: .Head }
+            }
+        }
+    }
+
+    // Synchronized output: the terminal shows the frame all at once.
+    out.push_str("\x1b[?2026h")
+    if s.shown.len() != total {
+        out.push_str("\x1b[0;1;")
+        out.push_str(o.background)
+        out.push_str("m\x1b[2J")
+        s.shown.clear()
+        for _ in 0..total { s.shown.push(blank) }
+    }
+    let style: Shade = .Empty
+    for y in 0..r.rows {
+        // The column the cursor is in, or past the edge when it is elsewhere.
+        let cursor = r.cols
+        for x in 0..r.cols {
+            let i = y * r.cols + x
+            let d = s.next[i]
+            if d == s.shown[i] { continue }
+            if cursor != x {
+                out.push_str("\x1b[")
+                out.push_u64(y + 1)
+                out.push_str(";")
+                out.push_u64(x + 1)
+                out.push_str("H")
+            }
+            if d.shade != .Empty && d.shade != style {
+                push_style(mut out, d.shade, o.palette)
+                style = d.shade
+            }
+            if d.what >= TITLE_BASE {
+                out.push_str(r.title[d.what - TITLE_BASE].text)
+            } else {
+                out.push_str(s.glyphs[d.what])
+            }
+            s.shown[i] = d
+            cursor = x + 1
+        }
+    }
+    out.push_str("\x1b[?2026l")
+}

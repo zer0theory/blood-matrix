@@ -1,0 +1,6 @@
+Package {
+    name: "blood_matrix"
+    version: "0.1.0"
+    entry: "blood_matrix.main"
+    caps: [.Clock, .Env, .Process, .Stdio, .Tty]
+}

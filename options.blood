@@ -1,0 +1,252 @@
+/// Command-line options, matching tmatrix 1.4.
+namespace blood_matrix
+
+/// An inclusive range of whole numbers.
+@derive(Copy, Eq)
+pub struct Span {
+    lo: u64
+    hi: u64
+}
+
+/// Colors of one streak: the bright front, then three darker steps toward the tail.
+@derive(Copy, Eq)
+pub struct Palette {
+    bright: u64
+    mid: u64
+    dim: u64
+    last: u64
+}
+
+pub struct Options {
+    steps_per_sec: u64
+    speed_lo: f64
+    speed_hi: f64
+    start_gap: Span
+    gap: Span
+    length: Span
+    update: Span
+    fade: bool
+    palette: Palette
+    /// SGR parameters that set the background.
+    background: str
+    title: str
+}
+
+pub enum Command {
+    Run { options: Options }
+    Help
+    Version
+}
+
+/// A command line that can't be used; `text` is the message for the user.
+pub struct BadUsage {
+    text: str
+}
+
+/// The largest number any range option accepts.
+const RANGE_MAX: u64 = 9999
+
+/// Pure black as RGB, since themes can remap numbered colors. A translucent kitty whose own
+/// background is also pure black shows it see-through.
+const TRUE_BLACK: str = "48;2;0;0;0"
+
+pub fn Options.defaults() -> Options {
+    Options {
+        steps_per_sec: 10,
+        speed_lo: 0.5,
+        speed_hi: 1.5,
+        start_gap: Span { lo: 10, hi: 30 },
+        gap: Span { lo: 0, hi: 40 },
+        length: Span { lo: 1, hi: 30 },
+        update: Span { lo: 10, hi: 20 },
+        fade: true,
+        palette: Palette { bright: 10, mid: 28, dim: 22, last: 234 },
+        background: TRUE_BLACK.clone(),
+        title: "",
+    }
+}
+
+fn bad_value(name: str, value: str) -> BadUsage {
+    BadUsage { text: "Invalid value '$value' specified for $name" }
+}
+
+/// Splits `MIN,MAX`.
+fn halves(name: str, value: str) -> Vec<str> fails { BadUsage } {
+    let parts = value.split(",")
+    if parts.len() != 2 { fail bad_value(name, value) }
+    parts
+}
+
+fn parse_count(name: str, value: str, part: str) -> u64 fails { BadUsage } {
+    let n = std.num.parse_u64(part) catch { _ => fail bad_value(name, value) }
+    if n > RANGE_MAX { fail bad_value(name, value) }
+    n
+}
+
+pub fn parse_span(name: str, value: str, least: u64) -> Span fails { BadUsage } {
+    let parts = halves(name, value)?
+    let lo = parse_count(name, value, parts[0])?
+    let hi = parse_count(name, value, parts[1])?
+    if lo < least || lo > hi { fail bad_value(name, value) }
+    Span { lo, hi }
+}
+
+fn parse_speed(name: str, value: str, part: str) -> f64 fails { BadUsage } {
+    let n = std.num.parse_f64(part) catch { _ => fail bad_value(name, value) }
+    // Written so that NaN is refused too.
+    if !(n >= 0.0 && n <= 10.0) { fail bad_value(name, value) }
+    n
+}
+
+pub fn parse_palette(name: str, value: str) -> Palette fails { BadUsage } {
+    if value == "green" || value == "default" { return Palette { bright: 10, mid: 28, dim: 22, last: 234 } }
+    if value == "white" { return Palette { bright: 15, mid: 246, dim: 240, last: 234 } }
+    if value == "gray" { return Palette { bright: 246, mid: 242, dim: 238, last: 234 } }
+    if value == "black" { return Palette { bright: 240, mid: 238, dim: 236, last: 234 } }
+    if value == "red" { return Palette { bright: 196, mid: 124, dim: 52, last: 234 } }
+    if value == "yellow" { return Palette { bright: 226, mid: 178, dim: 94, last: 234 } }
+    if value == "blue" { return Palette { bright: 33, mid: 26, dim: 18, last: 234 } }
+    if value == "magenta" { return Palette { bright: 201, mid: 127, dim: 53, last: 234 } }
+    if value == "cyan" { return Palette { bright: 51, mid: 38, dim: 24, last: 234 } }
+    fail bad_value(name, value)
+}
+
+/// The SGR parameters that set background color `value`.
+pub fn parse_background(name: str, value: str) -> str fails { BadUsage } {
+    if value == "black" { return TRUE_BLACK.clone() }
+    let names = ["red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+    for i in 0..names.len() {
+        if names[i] == value { return "${41 + i}" }
+    }
+    if value == "default" { return "49" }
+    if value == "gray" { return "100" }
+    fail bad_value(name, value)
+}
+
+fn check_title(name: str, value: str) fails { BadUsage } {
+    for c in value.chars() {
+        if c < 32 || (c >= 127 && c < 160) {
+            fail BadUsage { text: "The value for $name can't contain control characters" }
+        }
+    }
+}
+
+/// Applies one option that takes a value. `name` is how the user spelled it.
+fn apply(mut o: Options, name: str, value: str) fails { BadUsage } {
+    if name == "-s" || name == "--steps-per-sec" {
+        let n = parse_count(name, value, value)?
+        if n < 1 || n > 60 { fail bad_value(name, value) }
+        o.steps_per_sec = n
+    } else if name == "-f" || name == "--fall-speed" {
+        let parts = halves(name, value)?
+        let lo = parse_speed(name, value, parts[0])?
+        let hi = parse_speed(name, value, parts[1])?
+        if lo > hi { fail bad_value(name, value) }
+        o.speed_lo = lo
+        o.speed_hi = hi
+    } else if name == "-G" || name == "--start-gap" {
+        o.start_gap = parse_span(name, value, 0)?
+    } else if name == "-g" || name == "--gap" {
+        o.gap = parse_span(name, value, 0)?
+    } else if name == "-l" {
+        o.length = parse_span(name, value, 1)?
+    } else if name == "-r" {
+        o.update = parse_span(name, value, 0)?
+    } else if name == "-C" || name == "--color" {
+        o.palette = parse_palette(name, value)?
+    } else if name == "-c" || name == "--background" {
+        o.background = parse_background(name, value)?
+    } else if name == "-t" || name == "--title" {
+        check_title(name, value)?
+        o.title = value.clone()
+    } else if name == "--mode" {
+        if value == "dense" {
+            o.start_gap = Span { lo: 4, hi: 9 }
+            o.gap = Span { lo: 4, hi: 9 }
+            o.length = Span { lo: 4, hi: 20 }
+            o.fade = false
+        } else if value != "default" {
+            fail bad_value(name, value)
+        }
+    } else {
+        fail BadUsage { text: "Unknown option: $name" }
+    }
+}
+
+pub fn parse_args(args: Vec<str>) -> Command fails { BadUsage } {
+    let o = Options.defaults()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--help" { return .Help }
+        if arg == "--version" { return .Version }
+        if arg == "--fade" {
+            o.fade = true
+            continue
+        }
+        if arg == "--no-fade" {
+            o.fade = false
+            continue
+        }
+        if arg.starts_with("--") {
+            let cut = arg.find("=") ?? arg.len()
+            if cut < arg.len() {
+                apply(mut o, arg[0..cut].clone(), arg[cut + 1..arg.len()].clone())?
+                continue
+            }
+        } else if !arg.starts_with("-") || arg.len() < 2 || !arg.is_char_boundary(2) {
+            fail BadUsage { text: "Unknown option: $arg" }
+        } else if arg.len() > 2 {
+            // A value attached to its short option, as in `-s60`.
+            apply(mut o, arg[0..2].clone(), arg[2..arg.len()].clone())?
+            continue
+        }
+        if i >= args.len() {
+            // An unknown option is reported as such, even in last place.
+            apply(mut o, arg, "") catch { BadUsage { text } => {
+                if text.starts_with("Unknown") { fail BadUsage { text } }
+            } }
+            fail BadUsage { text: "No value specified for $arg" }
+        }
+        apply(mut o, arg, args[i])?
+        i += 1
+    }
+    .Run(o)
+}
+
+pub const VERSION_TEXT: str = "bmatrix version 0.1.0\nA re-creation of TMatrix 1.4 (https://github.com/M4444/TMatrix) in Blood.\n"
+
+pub const HELP_TEXT: str = """
+Usage: bmatrix [OPTION]...
+Simulates the digital rain effect from The Matrix.
+Use 'p' to pause and 'q' to quit.
+
+      --mode=MODE              Set the mode of the rain: default, dense
+  -s, --steps-per-sec=VALUE    Run this many steps per second, 1 to 60
+                               Default: 10
+  -f, --fall-speed=RANGE       Set the range for the fall speed
+                               0 to 10.0; decimals are allowed
+                               Default: 0.5,1.5
+  -G, --start-gap=RANGE        Set the range for the starting gaps
+                               Default: 10,30
+  -g, --gap=RANGE              Set the range for the gaps between streaks
+                               Default: 0,40
+  -l RANGE                     Set the range for the length of streaks
+                               At least 1. Default: 1,30
+  -r RANGE                     Set the range for the character update rate
+                               In steps; 0 means no change. Default: 10,20
+      --fade                   Enable fading characters (default)
+      --no-fade                Disable fading characters
+  -C, --color=COLOR            Set the color of the characters
+                               Default: green
+  -c, --background=COLOR       Set the color of the background
+                               Default: black
+  -t, --title=TEXT             Set the title that appears in the rain
+                               It must fit in the terminal to be shown
+      --help                   Display this help and exit
+      --version                Output version information and exit
+
+RANGE is MIN,MAX. COLOR is one of: default, white, gray, black, red, green,
+yellow, blue, magenta, cyan.
+"""

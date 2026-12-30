@@ -1,0 +1,148 @@
+/// The terminal program: raw keys, timing and signals around the rain.
+namespace blood_matrix
+
+const NS_PER_SEC: u64 = 1_000_000_000
+
+/// Alternate screen, hidden cursor, no line wrap.
+const ENTER: str = "\x1b[?1049h\x1b[?25l\x1b[?7l"
+const LEAVE: str = "\x1b[?2026l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
+
+// `Fd` is linear, so each helper borrows the standard descriptor and gives it back.
+
+fn term_size() -> std.sys.Winsize needs { std.sys.Tty } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(1)
+    let got = try std.sys.Tty.winsize(fd)
+    let _ = std.os.into_raw(move fd)
+    got?
+}
+
+fn raw_on() -> std.sys.TtyMode needs { std.sys.Tty } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(0)
+    let got = try std.sys.Tty.raw_mode(fd)
+    let _ = std.os.into_raw(move fd)
+    got?
+}
+
+fn raw_off(mode: std.sys.TtyMode) needs { std.sys.Tty } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(0)
+    let got = try std.sys.Tty.restore(fd, mode)
+    let _ = std.os.into_raw(move fd)
+    got?
+}
+
+@derive(Copy, Eq)
+pub enum Action { Continue, Quit }
+
+/// Acts on pressed keys: `p` flips `paused`; `q` and Ctrl-C quit.
+pub fn on_keys(keys: [u8], mut paused: bool) -> Action {
+    for k in keys {
+        if k == 'q' || k == 'Q' || k == 3 { return .Quit }
+        if k == 'p' || k == 'P' { paused = !paused }
+    }
+    .Continue
+}
+
+/// Rains until the user quits or `signals` reports one.
+fn animate(o: Options, signals: std.sys.SignalWatcher, mut poller: std.sys.Poller)
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Signals }
+    fails { std.sys.IoError }
+{
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let screen = Screen.new()
+    let glyphs = screen.glyphs.len()
+    let size = term_size()?
+    let rain = Rain.new(size.rows.to_u64(), size.cols.to_u64(), o, glyphs, std.sys.Clock.now())
+    let out = std.bytes.Bytes.new()
+    let keys = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let step_ns = NS_PER_SEC / o.steps_per_sec
+    let due = std.sys.Clock.now() + step_ns
+    let paused = false
+    loop {
+        if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
+        let now = std.sys.Clock.now()
+        if now < due {
+            // Wake at least four times a second to notice signals.
+            let wait = std.num.min(due - now, NS_PER_SEC / 4)
+            if std.sys.Poll.wait(mut poller, mut events, .Some(wait))? > 0 {
+                keys.clear()
+                if std.sys.Stdio.read_in_max(mut keys, 64)? == 0 { return }
+                if on_keys(keys.view_of(), mut paused) == .Quit { return }
+            }
+            continue
+        }
+        // After a stall (a suspended laptop, say), carry on from now instead of catching up.
+        due = if now - due > step_ns { now + step_ns } else { due + step_ns }
+
+        let seen = term_size()?
+        let resized = seen.rows != size.rows || seen.cols != size.cols
+        if resized {
+            size = seen
+            rain.resize(size.rows.to_u64(), size.cols.to_u64(), o, glyphs)
+            screen.invalidate()
+        }
+        if paused && !resized { continue }
+        if !paused { rain.step(o, glyphs) }
+        out.clear()
+        screen.draw(rain, o, mut out)
+        std.sys.Stdio.write_out_no_sigpipe(out.view_of())?
+    }
+}
+
+/// Sets the terminal up, rains, and always puts the terminal back.
+fn run(o: Options)
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Signals }
+    fails { std.sys.IoError }
+{
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    let done = try with_terminal(o, signals)
+    let closed = try std.sys.Signals.close(move signals)
+    done?
+    closed?
+}
+
+fn with_terminal(o: Options, signals: std.sys.SignalWatcher)
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Signals }
+    fails { std.sys.IoError }
+{
+    let poller = std.sys.Poll.open()?
+    let old = raw_on()?
+    let entered = try std.sys.Stdio.write_out_no_sigpipe(ENTER)
+    let rained = try animate(o, signals, mut poller)
+    let left = try std.sys.Stdio.write_out_no_sigpipe(LEAVE)
+    let restored = try raw_off(old)
+    let closed = try std.sys.Poll.close(mut poller)
+    entered?
+    rained?
+    left?
+    restored?
+    closed?
+}
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Signals }
+{
+    try {
+        match parse_args(std.os.args())? {
+            .Help => std.sys.Stdio.write_out(HELP_TEXT.trim_start())?
+            .Version => std.sys.Stdio.write_out(VERSION_TEXT)?
+            .Run(o) => {
+                if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+                    std.sys.Stdio.eprintln("bmatrix: needs a terminal for input and output")
+                    return 1
+                }
+                run(o)?
+            }
+        }
+        0
+    } catch {
+        BadUsage { text } => {
+            std.sys.Stdio.eprintln("$text\nTry 'bmatrix --help' for more information.")
+            2
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bmatrix: terminal I/O failed: $path")
+            1
+        }
+    }
+}
